@@ -1,0 +1,12 @@
+.git
+.gitignore
+**/*build*/
+tg_bot_data_dev/
+.env.dev
+proxychains.dev.conf
+proxychains.dev.conf.example
+run-dev-bot-api.sh
+scripts/
+.vscode/
+docker/telegram-bot-api.bin
+telegram-bot-api.bin

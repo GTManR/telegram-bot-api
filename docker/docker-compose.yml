@@ -1,6 +1,8 @@
 services:
   telegram-bot-api:
-    build: .
+    build:
+      context: /opt/dev/Code/telegram-bot-api
+      dockerfile: docker/Dockerfile
     container_name: telegram-bot-api
     restart: always
     env_file:
