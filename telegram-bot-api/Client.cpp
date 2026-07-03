@@ -397,12 +397,15 @@ bool Client::init_methods() {
   methods_.emplace("deletewebhook", &Client::process_set_webhook_query);
   methods_.emplace("getwebhookinfo", &Client::process_get_webhook_info_query);
   methods_.emplace("getfile", &Client::process_get_file_query);
+  methods_.emplace("getfiledownloadprogress", &Client::process_get_file_download_progress_query);
+  methods_.emplace("cancelfiledownload", &Client::process_cancel_file_download_query);
   return true;
 }
 
 bool Client::is_local_method(td::Slice method) {
   return method == "close" || method == "logout" || method == "getme" || method == "getupdates" ||
-         method == "setwebhook" || method == "deletewebhook" || method == "getwebhookinfo";
+         method == "setwebhook" || method == "deletewebhook" || method == "getwebhookinfo" ||
+         method == "getfiledownloadprogress" || method == "cancelfiledownload";
 }
 
 class Client::JsonEmptyObject final : public td::Jsonable {
@@ -9275,9 +9278,26 @@ td_api::object_ptr<td_api::Object> Client::execute(object_ptr<td_api::Function> 
 }
 
 void Client::on_update_file(object_ptr<td_api::file> file) {
+  if (file == nullptr || file->local_ == nullptr) {
+    return;
+  }
   auto file_id = file->id_;
   if (!is_file_being_downloaded(file_id)) {
     return;
+  }
+  auto session_it = file_download_sessions_.find(file_id);
+  if (session_it != file_download_sessions_.end()) {
+    auto &session = session_it->second;
+    session.file_size = td::max<int64>(session.file_size, file->expected_size_);
+    if (file->size_ > 0) {
+      session.file_size = td::max<int64>(session.file_size, file->size_);
+    }
+    session.downloaded_size = file->local_->downloaded_size_;
+    session.is_downloading_active = file->local_->is_downloading_active_;
+    session.is_downloading_completed = file->local_->is_downloading_completed_;
+    if (!file->local_->path_.empty()) {
+      session.in_progress_path = file->local_->path_;
+    }
   }
   if (!parameters_->local_mode_ && file->local_->downloaded_size_ > MAX_DOWNLOAD_FILE_SIZE) {
     if (file->local_->is_downloading_active_) {
@@ -9294,6 +9314,17 @@ void Client::on_update_file(object_ptr<td_api::file> file) {
     if (closing_ || logging_out_) {
       auto error = get_closing_error();
       return on_file_download(file_id, td::Status::Error(error.code, error.message));
+    }
+
+    if (cancelled_file_download_ids_.erase(file_id)) {
+      auto error = td::Status::Error(499, "Request cancelled: file download was cancelled");
+      return on_file_download(file_id, std::move(error));
+    }
+
+    // TDLib may briefly report inactive while retrying after transient CDN errors (e.g. 203).
+    if (!file->local_->is_downloading_completed_ && file->expected_size_ > 0 &&
+        file->local_->downloaded_size_ < file->expected_size_) {
+      return;
     }
 
     auto error = td::Status::Error(400, "Bad Request: wrong file_id or the file is temporarily unavailable");
@@ -16539,19 +16570,267 @@ td::Status Client::process_get_webhook_info_query(PromisedQueryPtr &query) {
 
 td::Status Client::process_get_file_query(PromisedQueryPtr &query) {
   td::string file_id = query->arg("file_id").str();
-  check_remote_file_id(file_id, std::move(query), [this](object_ptr<td_api::file> file, PromisedQueryPtr query) {
-    do_get_file(std::move(file), std::move(query));
+  td::string download_tag;
+  if (query->has_arg("download_tag")) {
+    download_tag = query->arg("download_tag").str();
+  } else if (query->has_arg("request_id")) {
+    download_tag = query->arg("request_id").str();
+  }
+  check_remote_file_id(file_id, std::move(query), [this, download_tag = std::move(download_tag)](
+                                                     object_ptr<td_api::file> file, PromisedQueryPtr query) mutable {
+    do_get_file(std::move(file), std::move(query), std::move(download_tag));
   });
   return td::Status::OK();
 }
 
-void Client::do_get_file(object_ptr<td_api::file> file, PromisedQueryPtr query) {
+td::string Client::sanitize_download_tag(td::Slice tag) {
+  if (tag.empty() || tag.size() > 128) {
+    return td::string();
+  }
+  td::string result;
+  result.reserve(tag.size());
+  for (auto c : tag) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+        c == '.') {
+      result.push_back(static_cast<char>(c));
+    } else {
+      return td::string();
+    }
+  }
+  if (result == "." || result == "..") {
+    return td::string();
+  }
+  return result;
+}
+
+td::string Client::make_file_download_session_key(td::Slice tag, td::Slice remote_file_id) {
+  return PSTRING() << tag << '\xff' << remote_file_id;
+}
+
+td::Status Client::relocate_download_to_tag_dir(td::Slice tag, td::Slice src_path, td::string &dest_path) const {
+  auto safe_tag = sanitize_download_tag(tag);
+  if (safe_tag.empty()) {
+    return td::Status::Error("Invalid download_tag");
+  }
+  if (src_path.empty()) {
+    return td::Status::Error("Empty source path");
+  }
+
+  auto src = src_path.str();
+
+  dest_path = dir_ + "temp/" + safe_tag + TD_DIR_SLASH;
+  TRY_STATUS(td::mkdir(dest_path));
+  auto file_name = td::PathView(src).file_name();
+  if (file_name.empty()) {
+    return td::Status::Error("Can't resolve downloaded file name");
+  }
+  dest_path += file_name.str();
+
+  auto status = td::rename(src, dest_path);
+  if (status.is_error()) {
+    TRY_STATUS(td::copy_file(src, dest_path));
+    td::unlink(src).ignore();
+  }
+  return td::Status::OK();
+}
+
+void Client::cleanup_file_download_session(int32 file_id) {
+  auto session_it = file_download_sessions_.find(file_id);
+  if (session_it == file_download_sessions_.end()) {
+    return;
+  }
+  if (!session_it->second.download_tag.empty() && !session_it->second.remote_file_id.empty()) {
+    file_download_session_index_.erase(
+        make_file_download_session_key(session_it->second.download_tag, session_it->second.remote_file_id));
+  }
+  file_download_sessions_.erase(session_it);
+}
+
+const Client::FileDownloadSession *Client::find_file_download_session(td::Slice remote_file_id,
+                                                                     td::Slice download_tag) const {
+  auto safe_tag = sanitize_download_tag(download_tag);
+  if (safe_tag.empty() || remote_file_id.empty()) {
+    return nullptr;
+  }
+  auto key = make_file_download_session_key(safe_tag, remote_file_id);
+  auto index_it = file_download_session_index_.find(key);
+  if (index_it == file_download_session_index_.end()) {
+    return nullptr;
+  }
+  auto session_it = file_download_sessions_.find(index_it->second);
+  if (session_it == file_download_sessions_.end()) {
+    return nullptr;
+  }
+  return &session_it->second;
+}
+
+class Client::JsonFileDownloadProgress final : public td::Jsonable {
+ public:
+  JsonFileDownloadProgress(const FileDownloadSession *session, td::Slice remote_file_id, td::Slice download_tag,
+                           bool found)
+      : session_(session), remote_file_id_(remote_file_id), download_tag_(download_tag), found_(found) {
+  }
+  void store(td::JsonValueScope *scope) const {
+    auto object = scope->enter_object();
+    object("file_id", remote_file_id_);
+    object("download_tag", download_tag_);
+    if (!found_ || session_ == nullptr) {
+      object("found", td::JsonFalse());
+      object("is_active", td::JsonFalse());
+      object("is_completed", td::JsonFalse());
+      object("downloaded_size", 0);
+      object("file_size", 0);
+      return;
+    }
+    object("found", td::JsonTrue());
+    object("is_active", td::JsonBool(session_->is_downloading_active));
+    object("is_completed", td::JsonBool(session_->is_downloading_completed));
+    object("downloaded_size", session_->downloaded_size);
+    object("file_size", session_->file_size);
+    if (!session_->local_path.empty()) {
+      object("file_path", session_->local_path);
+    } else if (!session_->in_progress_path.empty()) {
+      object("file_path", session_->in_progress_path);
+    }
+  }
+
+ private:
+  const FileDownloadSession *session_;
+  td::Slice remote_file_id_;
+  td::Slice download_tag_;
+  bool found_;
+};
+
+void Client::answer_file_download_progress_query(td::Slice remote_file_id, td::Slice download_tag,
+                                                 PromisedQueryPtr query) const {
+  auto safe_tag = sanitize_download_tag(download_tag);
+  if (safe_tag.empty()) {
+    fail_query(400, "Bad Request: invalid download_tag", std::move(query));
+    return;
+  }
+  if (remote_file_id.empty()) {
+    fail_query(400, "Bad Request: file_id is empty", std::move(query));
+    return;
+  }
+  auto session = find_file_download_session(remote_file_id, safe_tag);
+  answer_query(JsonFileDownloadProgress(session, remote_file_id, safe_tag, session != nullptr), std::move(query));
+}
+
+td::Status Client::process_get_file_download_progress_query(PromisedQueryPtr &query) {
+  if (!parameters_->local_mode_) {
+    fail_query(400, "Bad Request: method is available only in local mode", std::move(query));
+    return td::Status::OK();
+  }
+  td::string file_id = query->arg("file_id").str();
+  td::string download_tag;
+  if (query->has_arg("download_tag")) {
+    download_tag = query->arg("download_tag").str();
+  } else if (query->has_arg("request_id")) {
+    download_tag = query->arg("request_id").str();
+  }
+  answer_file_download_progress_query(file_id, download_tag, std::move(query));
+  return td::Status::OK();
+}
+
+td::Status Client::process_cancel_file_download_query(PromisedQueryPtr &query) {
+  if (!parameters_->local_mode_) {
+    fail_query(400, "Bad Request: method is available only in local mode", std::move(query));
+    return td::Status::OK();
+  }
+  td::string file_id = query->arg("file_id").str();
+  td::string download_tag;
+  if (query->has_arg("download_tag")) {
+    download_tag = query->arg("download_tag").str();
+  } else if (query->has_arg("request_id")) {
+    download_tag = query->arg("request_id").str();
+  }
+  auto safe_tag = sanitize_download_tag(download_tag);
+  if (safe_tag.empty()) {
+    fail_query(400, "Bad Request: invalid download_tag", std::move(query));
+    return td::Status::OK();
+  }
+  if (file_id.empty()) {
+    fail_query(400, "Bad Request: file_id is empty", std::move(query));
+    return td::Status::OK();
+  }
+
+  auto session = find_file_download_session(file_id, safe_tag);
+  if (session == nullptr) {
+    answer_query(td::JsonTrue(), std::move(query), "Nothing to cancel");
+    return td::Status::OK();
+  }
+
+  auto index_it = file_download_session_index_.find(make_file_download_session_key(safe_tag, file_id));
+  if (index_it == file_download_session_index_.end()) {
+    answer_query(td::JsonTrue(), std::move(query), "Nothing to cancel");
+    return td::Status::OK();
+  }
+  auto td_file_id = index_it->second;
+  auto in_progress_path = session->in_progress_path;
+  auto local_path = session->local_path;
+  cancelled_file_download_ids_.insert(td_file_id);
+  if (is_file_being_downloaded(td_file_id)) {
+    send_request(make_object<td_api::cancelDownloadFile>(td_file_id, false),
+                 td::make_unique<TdOnCancelDownloadFileCallback>());
+  }
+  if (!in_progress_path.empty()) {
+    td::unlink(in_progress_path).ignore();
+  }
+  if (!local_path.empty()) {
+    td::unlink(local_path).ignore();
+  }
+  answer_query(td::JsonTrue(), std::move(query), "Download cancellation requested");
+  return td::Status::OK();
+}
+
+void Client::do_get_file(object_ptr<td_api::file> file, PromisedQueryPtr query, td::string download_tag) {
+  if (file == nullptr || file->local_ == nullptr || file->remote_ == nullptr) {
+    return fail_query(400, "Bad Request: invalid file", std::move(query));
+  }
   if (!parameters_->local_mode_ &&
       td::max(file->expected_size_, file->local_->downloaded_size_) > MAX_DOWNLOAD_FILE_SIZE) {  // speculative check
     return fail_query(400, "Bad Request: file is too big", std::move(query));
   }
 
   auto file_id = file->id_;
+  auto safe_tag = sanitize_download_tag(download_tag);
+  if (!download_tag.empty() && safe_tag.empty()) {
+    return fail_query(400, "Bad Request: invalid download_tag", std::move(query));
+  }
+  if (is_file_being_downloaded(file_id)) {
+    if (!safe_tag.empty()) {
+      auto session_it = file_download_sessions_.find(file_id);
+      if (session_it != file_download_sessions_.end() && !session_it->second.download_tag.empty() &&
+          session_it->second.download_tag != safe_tag) {
+        return fail_query(409, "Conflict: file is already being downloaded with a different download_tag",
+                          std::move(query));
+      }
+    }
+    file_download_listeners_[file_id].push_back(std::move(query));
+    return;
+  }
+  if (!safe_tag.empty()) {
+    auto prev_it = file_download_sessions_.find(file_id);
+    if (prev_it != file_download_sessions_.end()) {
+      if (!prev_it->second.download_tag.empty() && !prev_it->second.remote_file_id.empty()) {
+        file_download_session_index_.erase(
+            make_file_download_session_key(prev_it->second.download_tag, prev_it->second.remote_file_id));
+      }
+    }
+    FileDownloadSession session;
+    session.download_tag = safe_tag;
+    session.remote_file_id = file->remote_->id_;
+    session.file_size = td::max<int64>(file->expected_size_, file->size_);
+    session.downloaded_size = file->local_->downloaded_size_;
+    session.is_downloading_active = true;
+    session.is_downloading_completed = file->local_->is_downloading_completed_;
+    if (!file->local_->path_.empty()) {
+      session.in_progress_path = file->local_->path_;
+    }
+    file_download_sessions_[file_id] = std::move(session);
+    file_download_session_index_[make_file_download_session_key(safe_tag, file->remote_->id_)] = file_id;
+  }
+
   file_download_listeners_[file_id].push_back(std::move(query));
   send_request(make_object<td_api::downloadFile>(file_id, 1, 0, 0, false),
                td::make_unique<TdOnDownloadFileCallback>(this, file_id));
@@ -16564,19 +16843,56 @@ bool Client::is_file_being_downloaded(int32 file_id) const {
 void Client::on_file_download(int32 file_id, td::Result<object_ptr<td_api::file>> r_file) {
   auto it = file_download_listeners_.find(file_id);
   if (it == file_download_listeners_.end()) {
+    cleanup_file_download_session(file_id);
+    cancelled_file_download_ids_.erase(file_id);
     return;
   }
   auto queries = std::move(it->second);
   file_download_listeners_.erase(it);
   download_started_file_ids_.erase(file_id);
+  cancelled_file_download_ids_.erase(file_id);
+
+  auto session_it = file_download_sessions_.find(file_id);
+  td::string download_tag;
+  if (session_it != file_download_sessions_.end()) {
+    download_tag = session_it->second.download_tag;
+  }
+
   for (auto &query : queries) {
     if (r_file.is_error()) {
       const auto &error = r_file.error();
       fail_query_with_error(std::move(query), error.code(), error.public_message());
-    } else {
-      answer_query(JsonFile(r_file.ok().get(), this, true), std::move(query));
+      continue;
     }
+
+    auto file = r_file.move_as_ok();
+    if (file == nullptr || file->local_ == nullptr) {
+      fail_query(500, "Internal Server Error: invalid file object", std::move(query));
+      continue;
+    }
+    if (parameters_->local_mode_ && !download_tag.empty() && file->local_->is_downloading_completed_) {
+      td::string dest_path;
+      auto status = relocate_download_to_tag_dir(download_tag, file->local_->path_, dest_path);
+      if (status.is_ok()) {
+        file->local_->path_ = dest_path;
+        if (session_it != file_download_sessions_.end()) {
+          session_it->second.local_path = dest_path;
+          session_it->second.in_progress_path.clear();
+          session_it->second.is_downloading_active = false;
+          session_it->second.is_downloading_completed = true;
+          session_it->second.downloaded_size = td::max<int64>(session_it->second.downloaded_size, file->local_->downloaded_size_);
+          if (file->size_ > 0) {
+            session_it->second.file_size = file->size_;
+          }
+        }
+      } else {
+        LOG(WARNING) << "Failed to relocate tagged download for file_id=" << file_id << ": " << status;
+      }
+    }
+    answer_query(JsonFile(file.get(), this, true), std::move(query));
   }
+
+  cleanup_file_download_session(file_id);
 }
 
 void Client::return_stickers(object_ptr<td_api::stickers> stickers, PromisedQueryPtr query) {

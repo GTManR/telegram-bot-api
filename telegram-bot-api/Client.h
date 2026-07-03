@@ -87,6 +87,7 @@ class Client final : public WebhookActor::Callback {
 
   class JsonEmptyObject;
   class JsonFile;
+  class JsonFileDownloadProgress;
   class JsonDatedFile;
   class JsonDatedFiles;
   class JsonUser;
@@ -965,6 +966,8 @@ class Client final : public WebhookActor::Callback {
   td::Status process_set_webhook_query(PromisedQueryPtr &query);
   td::Status process_get_webhook_info_query(PromisedQueryPtr &query);
   td::Status process_get_file_query(PromisedQueryPtr &query);
+  td::Status process_get_file_download_progress_query(PromisedQueryPtr &query);
+  td::Status process_cancel_file_download_query(PromisedQueryPtr &query);
 
   void webhook_verified(td::string cached_ip_address) final;
   void webhook_success() final;
@@ -993,10 +996,28 @@ class Client final : public WebhookActor::Callback {
 
   void on_sent_story(object_ptr<td_api::story> &&story, PromisedQueryPtr query);
 
-  void do_get_file(object_ptr<td_api::file> file, PromisedQueryPtr query);
+  struct FileDownloadSession {
+    td::string download_tag;
+    td::string remote_file_id;
+    int64 file_size = 0;
+    int64 downloaded_size = 0;
+    bool is_downloading_active = false;
+    bool is_downloading_completed = false;
+    td::string local_path;
+    td::string in_progress_path;
+  };
+
+  void do_get_file(object_ptr<td_api::file> file, PromisedQueryPtr query, td::string download_tag = td::string());
 
   bool is_file_being_downloaded(int32 file_id) const;
   void on_file_download(int32 file_id, td::Result<object_ptr<td_api::file>> r_file);
+
+  static td::string sanitize_download_tag(td::Slice tag);
+  static td::string make_file_download_session_key(td::Slice tag, td::Slice remote_file_id);
+  td::Status relocate_download_to_tag_dir(td::Slice tag, td::Slice src_path, td::string &dest_path) const;
+  void cleanup_file_download_session(int32 file_id);
+  const FileDownloadSession *find_file_download_session(td::Slice remote_file_id, td::Slice download_tag) const;
+  void answer_file_download_progress_query(td::Slice remote_file_id, td::Slice download_tag, PromisedQueryPtr query) const;
 
   void return_stickers(object_ptr<td_api::stickers> stickers, PromisedQueryPtr query);
 
@@ -1520,6 +1541,9 @@ class Client final : public WebhookActor::Callback {
 
   td::FlatHashMap<int32, td::vector<PromisedQueryPtr>> file_download_listeners_;
   td::FlatHashSet<int32> download_started_file_ids_;
+  td::FlatHashMap<int32, FileDownloadSession> file_download_sessions_;
+  td::FlatHashMap<td::string, int32> file_download_session_index_;
+  td::FlatHashSet<int32> cancelled_file_download_ids_;
 
   struct YetUnsentMessage {
     int64 send_message_query_id = 0;

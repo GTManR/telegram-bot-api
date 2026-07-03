@@ -1,0 +1,19 @@
+services:
+  telegram-bot-api:
+    build: .
+    container_name: telegram-bot-api
+    restart: always
+    env_file:
+      - .env
+    volumes:
+      - ./tg_bot_data:/var/lib/telegram-bot-api
+    ports:
+      - "58081:8081"
+    networks:
+      - default
+      - mysql_net
+
+networks:
+  mysql_net:
+    external: true
+    name: mysql80_default
